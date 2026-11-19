@@ -1,0 +1,107 @@
+{
+  "collectionMethod": "batchscript",
+  "datapoints": [
+    {
+      "max": "",
+      "triggerInterval": 2,
+      "dataType": 7,
+      "maxDigits": 4,
+      "description": "Days remaining until the vCenter certificate expires (negative values indicate days past expiration).",
+      "interpretMethod": "namevalue",
+      "threshold": "< 60 30 14",
+      "interpretExpr": "DaysRemaining",
+      "type": "gauge",
+      "clearInterval": 0,
+      "originId": "m40hTiuJSYWY2ZUxoHXv5g",
+      "useValue": "output",
+      "min": "",
+      "name": "DaysRemaining",
+      "noData": "Do not trigger an alert",
+      "statusDisplayNames": []
+    }
+  ],
+  "searchKeywords": "vcenter,vmware,vsphere",
+  "displayedAs": "VMware vCenter Root Alarms",
+  "description": "Monitors alarm statuses on the vCenter Server root object, including the Certificate Status alarm. Default filter to only pull certificate and backup alarms. Optionally, set vcenter.rootalarms.collectall = true on device to get all alarms",
+  "appliesTo": "system.virtualization =~ \"VMware ESX vcenter\"",
+  "activeDiscovery": {
+    "deleteInactiveInstances": true,
+    "groupMethod": "none",
+    "discoveryMethod": "ad_script",
+    "autoDeleteInstances": false,
+    "disableDiscoveredInstances": false,
+    "filters": [],
+    "params": {
+      "type": "groovy",
+      "content": "/*******************************************************************************\n * VMware_vCenter_CertAlarms — Active Discovery (Alarms + Root Certs HTTPS 443)\n ******************************************************************************/\n\nimport com.logicmonitor.mod.Snippets\nimport com.santaba.agent.groovy.utils.GroovyScriptHelper as GSH\nimport com.vmware.vim25.EventFilterSpec\nimport com.vmware.vim25.EventFilterSpecByTime\nimport com.vmware.vim25.mo.Alarm\nimport groovy.json.JsonSlurper\nimport java.io.ByteArrayInputStream\nimport java.security.cert.CertificateFactory\nimport java.security.cert.X509Certificate\n\ndef debug = false\ndef log = false\ndef logCacheContext = \"VMWare_vSphere\"\n\ndef modLoader = GSH.getInstance(GroovySystem.version).getScript(\"Snippets\", Snippets.getLoader()).withBinding(getBinding())\ndef lmDebugSnip = modLoader.load(\"lm.debug\", \"1\")\ndef lmDebug = lmDebugSnip.debugSnippetFactory(out, debug, log, logCacheContext)\ndef cacheSnip = modLoader.load(\"lm.cache\", \"0\")\ndef cache = cacheSnip.cacheSnippetFactory(lmDebug, logCacheContext)\ndef vSphereSDKSnip = modLoader.load(\"vmware.vsphere.sdk\")\n\ntry {\n    def vSphereSDK = vSphereSDKSnip.vSphereAutomationSDKFactory(hostProps, lmDebug, cache)\n    def si = vSphereSDK.svc.getServiceInstance()\n    def rootFolder = si.getRootFolder()\n    def alarmManager = si.getAlarmManager()\n\n    // -------------------------------------------------------------------------\n    // PART 1: Discover vCenter Root Certificate Alarms (SOAP API)\n    // -------------------------------------------------------------------------\n    def alarmStates = alarmManager.getAlarmState(rootFolder) ?: []\n    alarmStates = alarmStates.findAll { it.entity?.val == rootFolder.MOR.val }\n\n    String certEventSummary = null\n\n    alarmStates.each { alarmState ->\n        def wildValue = alarmState.key\n        def alarmName = \"\"\n        def description = \"\"\n\n        try {\n            def alarmObj = new Alarm(si.getServerConnection(), alarmState.alarm)\n            def info = alarmObj.getAlarmInfo()\n            alarmName = info?.name ?: \"\"\n            description = info?.description ?: \"\"\n        } catch (Exception ignored) {\n            return\n        }\n\n        // Filter: Match certificate/VECS/STS in ALARM NAME only; exclude vSAN & \"Failed to update\" alarms\n        def lowerName = alarmName.toLowerCase()\n        def isCertAlarm = (lowerName =~ /\\b(certificate|certificates|vecs|sts)\\b/)\n        def isExcludedAlarm = lowerName.contains(\"vsan\") ||\n                              lowerName.contains(\"failed to update\")\n\n        if (!isCertAlarm || isExcludedAlarm) {\n            return\n        }\n\n        // Strip Broadcom/VMware KB URLs, trailing \"Refer to...\" text, and invalid LM characters\n        def wildAlias = alarmName.replaceAll(/(?i)(please\\s+)?refer\\s+to\\s+https?:\\/\\/\\S+.*/, \"\")\n                                 .replaceAll(/https?:\\/\\/\\S+/, \"\")\n                                 .replaceAll(/[:\\\\#]/, \"_\")\n                                 .replaceAll(/\\s+/, \" \")\n                                 .trim() ?: wildValue\n        def cleanDesc = description.replaceAll(/[\\r\\n#]+/, \" \").trim()\n\n        if (certEventSummary == null) {\n            certEventSummary = fetchLatestCertEvent(si)\n        }\n        def safeCertDetail = sanitizePropertyValue(certEventSummary ?: \"No recent VECS expiration event found in last 48h\")\n\n        println \"${wildValue}##${wildAlias}##${cleanDesc}####auto.item.type=alarm&auto.cert.detail=${safeCertDetail}\"\n    }\n\n    // -------------------------------------------------------------------------\n    // PART 2: Discover Individual TRUSTED_ROOTS Certificates (REST API)\n    // -------------------------------------------------------------------------\n    try {\n        def chainsResp = vSphereSDK.rest.get(\"/api/vcenter/certificate-management/vcenter/trusted-root-chains\")\n        def chains = (chainsResp instanceof String) ? new JsonSlurper().parseText(chainsResp) : chainsResp\n        def certFactory = CertificateFactory.getInstance(\"X.509\")\n\n        chains.each { item ->\n            def chainId = (item instanceof Map) ? item.chain : item\n            if (!chainId) return\n\n            def detailResp = vSphereSDK.rest.get(\"/api/vcenter/certificate-management/vcenter/trusted-root-chains/${chainId}\")\n            def detail = (detailResp instanceof String) ? new JsonSlurper().parseText(detailResp) : detailResp\n            def pemList = detail?.cert_chain?.cert_chain ?: []\n\n            pemList.eachWithIndex { pem, idx ->\n                try {\n                    X509Certificate cert = (X509Certificate) certFactory.generateCertificate(\n                        new ByteArrayInputStream(pem.getBytes(\"UTF-8\"))\n                    )\n                    def subject = cert.getSubjectX500Principal().getName()\n                    def cn = (subject =~ /CN=([^,]+)/).with { it.find() ? it.group(1) : subject }\n                    def expiresOn = cert.getNotAfter().format(\"yyyy-MM-dd\")\n\n                    def wildValue = \"rootcert_${chainId}_${idx}\".replaceAll(/[^a-zA-Z0-9_.-]/, \"_\")\n                    def wildAlias = \"RootCA: ${cn} (${chainId})\".replaceAll(/[:\\\\#]/, \"_\").trim()\n                    def safeDetail = sanitizePropertyValue(\"Subject: ${subject} | Expires: ${expiresOn}\")\n\n                    println \"${wildValue}##${wildAlias}##Trusted Root CA Certificate####auto.item.type=rootcert&auto.cert.detail=${safeDetail}&auto.cert.expires=${expiresOn}\"\n                } catch (Exception ignored) {}\n            }\n        }\n    } catch (Exception ignored) {}\n\n    return 0\n} catch (Exception e) {\n    println \"Discovery error: ${e.class.name} - ${e.message}\"\n    return 1\n}\n\ndef fetchLatestCertEvent(def si) {\n    try {\n        def eventMgr = si.getEventManager()\n        if (!eventMgr) return \"\"\n\n        def filter = new EventFilterSpec()\n        filter.setEventTypeId([\"com.vmware.vc.vecs.CertExpirationEvent\", \"EventEx\"] as String[])\n\n        def timeFilter = new EventFilterSpecByTime()\n        def cal = Calendar.getInstance()\n        cal.add(Calendar.HOUR, -48)\n        timeFilter.setBeginTime(cal)\n        filter.setTime(timeFilter)\n\n        def events = eventMgr.queryEvents(filter) ?: []\n        def certEvents = events.findAll { ev ->\n            def msg = ev.fullFormattedMessage ?: \"\"\n            def lowerMsg = msg.toLowerCase()\n            lowerMsg.contains(\"certificate\") &&\n            !lowerMsg.contains(\"vsan\") &&\n            !lowerMsg.contains(\"failed to update\") &&\n            (lowerMsg.contains(\"expire\") || lowerMsg.contains(\"vecs\"))\n        }\n\n        if (certEvents) {\n            def messages = certEvents.collect { it.fullFormattedMessage?.trim() }.unique().takeRight(5)\n            return messages.join(\" | \")\n        }\n    } catch (Exception ignored) {}\n    return \"\"\n}\n\ndef sanitizePropertyValue(String val) {\n    if (!val) return \"\"\n    return val.replaceAll(/[\\r\\n]+/, \" \")\n              .replaceAll(/[#&=]/, \"-\")\n              .trim()\n}"
+    },
+    "discoveryInterval": "60m",
+    "enabled": true,
+    "showDeletedInstanceDays": 0
+  },
+  "collectionAttrs": {
+    "type": "groovy",
+    "content": "/*******************************************************************************\r\n * VMware_vCenter_CertAlarms — Collection (Alarms + Root Certs Countdown)\r\n ******************************************************************************/\r\n\r\nimport com.logicmonitor.mod.Snippets\r\nimport com.santaba.agent.groovy.utils.GroovyScriptHelper as GSH\r\nimport com.vmware.vim25.EventFilterSpec\r\nimport com.vmware.vim25.EventFilterSpecByTime\r\nimport com.vmware.vim25.mo.Alarm\r\nimport groovy.json.JsonSlurper\r\nimport java.io.ByteArrayInputStream\r\nimport java.security.cert.CertificateFactory\r\nimport java.security.cert.X509Certificate\r\nimport java.text.SimpleDateFormat\r\nimport java.util.concurrent.TimeUnit\r\n\r\ndef debug = false\r\ndef log = false\r\ndef logCacheContext = \"VMWare_vSphere\"\r\n\r\ndef modLoader = GSH.getInstance(GroovySystem.version).getScript(\"Snippets\", Snippets.getLoader()).withBinding(getBinding())\r\ndef lmDebugSnip = modLoader.load(\"lm.debug\", \"1\")\r\ndef lmDebug = lmDebugSnip.debugSnippetFactory(out, debug, log, logCacheContext)\r\ndef cacheSnip = modLoader.load(\"lm.cache\", \"0\")\r\ndef cache = cacheSnip.cacheSnippetFactory(lmDebug, logCacheContext)\r\ndef vSphereSDKSnip = modLoader.load(\"vmware.vsphere.sdk\")\r\n\r\ndef entityStatusMap = [\r\n        \"gray\"  : 0,\r\n        \"green\" : 1,\r\n        \"yellow\": 2,\r\n        \"red\"   : 3\r\n]\r\n\r\ntry {\r\n    def vSphereSDK = vSphereSDKSnip.vSphereAutomationSDKFactory(hostProps, lmDebug, cache)\r\n    def si = vSphereSDK.svc.getServiceInstance()\r\n    def rootFolder = si.getRootFolder()\r\n    def alarmManager = si.getAlarmManager()\r\n    def nowMillis = System.currentTimeMillis()\r\n\r\n    // -------------------------------------------------------------------------\r\n    // PART 1: Collect Root Certificate Alarm States & Event Countdown\r\n    // -------------------------------------------------------------------------\r\n    def alarmStates = alarmManager.getAlarmState(rootFolder) ?: []\r\n    alarmStates = alarmStates.findAll { it.entity?.val == rootFolder.MOR.val }\r\n\r\n    Long eventDaysRemaining = null\r\n    boolean eventQueried = false\r\n\r\n     alarmStates.each { alarmState ->\r\n        def alarmName = \"\"\r\n        try {\r\n            def alarmObj = new Alarm(si.getServerConnection(), alarmState.alarm)\r\n            alarmName = alarmObj.getAlarmInfo()?.name ?: \"\"\r\n        } catch (Exception ignored) {\r\n            return\r\n        }\r\n\r\n        // ---> PASTE THE UPDATED FILTER HERE <---\r\n        def lowerName = alarmName.toLowerCase()\r\n        def isCertAlarm = (lowerName =~ /\\b(certificate|certificates|vecs|sts)\\b/)\r\n        def isExcludedAlarm = lowerName.contains(\"vsan\") ||\r\n                              lowerName.startsWith(\"failed to update\")\r\n\r\n        if (!isCertAlarm || isExcludedAlarm) {\r\n            return\r\n        }\r\n        // ---> END OF FILTER <---\r\n\r\n        def statusStr = alarmState.overallStatus?.value?.toLowerCase()\r\n        def statusCode = entityStatusMap.containsKey(statusStr) ? entityStatusMap[statusStr] : 0\r\n\r\n        println \"${alarmState.key}.State=${statusCode}\"\r\n        println \"${alarmState.key}.Acknowledged=${alarmState.acknowledged ? 1 : 0}\"\r\n\r\n        // If the alarm is Yellow (2) or Red (3), extract the expiration date from vCenter Events\r\n        if (statusCode >= 2) {\r\n            if (!eventQueried) {\r\n                eventDaysRemaining = extractDaysFromCertEvents(si, nowMillis)\r\n                eventQueried = true\r\n            }\r\n            if (eventDaysRemaining != null) {\r\n                println \"${alarmState.key}.DaysRemaining=${eventDaysRemaining}\"\r\n            }\r\n        }\r\n    }\r\n\r\n    // -------------------------------------------------------------------------\r\n    // PART 2: Collect DaysRemaining for TRUSTED_ROOTS Certificates\r\n    // -------------------------------------------------------------------------\r\n    try {\r\n        def chainsResp = vSphereSDK.rest.get(\"/api/vcenter/certificate-management/vcenter/trusted-root-chains\")\r\n        def chains = (chainsResp instanceof String) ? new JsonSlurper().parseText(chainsResp) : chainsResp\r\n        def certFactory = CertificateFactory.getInstance(\"X.509\")\r\n\r\n        chains.each { item ->\r\n            def chainId = (item instanceof Map) ? item.chain : item\r\n            if (!chainId) return\r\n\r\n            def detailResp = vSphereSDK.rest.get(\"/api/vcenter/certificate-management/vcenter/trusted-root-chains/${chainId}\")\r\n            def detail = (detailResp instanceof String) ? new JsonSlurper().parseText(detailResp) : detailResp\r\n            def pemList = detail?.cert_chain?.cert_chain ?: []\r\n\r\n            pemList.eachWithIndex { pem, idx ->\r\n                try {\r\n                    X509Certificate cert = (X509Certificate) certFactory.generateCertificate(\r\n                        new ByteArrayInputStream(pem.getBytes(\"UTF-8\"))\r\n                    )\r\n                    long diffMillis = cert.getNotAfter().getTime() - nowMillis\r\n                    long daysRemaining = TimeUnit.MILLISECONDS.toDays(diffMillis)\r\n\r\n                    def wildValue = \"rootcert_${chainId}_${idx}\".replaceAll(/[^a-zA-Z0-9_.-]/, \"_\")\r\n                    println \"${wildValue}.DaysRemaining=${daysRemaining}\"\r\n                } catch (Exception ignored) {}\r\n            }\r\n        }\r\n    } catch (Exception ignored) {}\r\n\r\n    return 0\r\n} catch (Exception e) {\r\n    lmDebug.LMDebugPrint(\"Collection failed: ${e.message}\")\r\n    return 1\r\n}\r\n\r\n/**\r\n * Queries vCenter EventManager for recent certificate expiration events and parses the earliest expiration date\r\n */\r\ndef extractDaysFromCertEvents(def si, long nowMillis) {\r\n    try {\r\n        def eventMgr = si.getEventManager()\r\n        if (!eventMgr) return null\r\n\r\n        def filter = new EventFilterSpec()\r\n        filter.setEventTypeId([\"com.vmware.vc.vecs.CertExpirationEvent\", \"EventEx\"] as String[])\r\n\r\n        def timeFilter = new EventFilterSpecByTime()\r\n        def cal = Calendar.getInstance()\r\n        cal.add(Calendar.HOUR, -72)\r\n        timeFilter.setBeginTime(cal)\r\n        filter.setTime(timeFilter)\r\n\r\n        def events = eventMgr.queryEvents(filter) ?: []\r\n        Long minDays = null\r\n\r\n        // Use string patterns to avoid Groovy slashy-regex map key syntax issues\r\n        def datePatterns = [\r\n            [regex: '(\\\\d{4}-\\\\d{2}-\\\\d{2}[T\\\\s]\\\\d{2}:\\\\d{2}:\\\\d{2})', format: \"yyyy-MM-dd'T'HH:mm:ss\"],\r\n            [regex: '(\\\\d{4}-\\\\d{2}-\\\\d{2})',                          format: \"yyyy-MM-dd\"],\r\n            [regex: '([A-Za-z]{3}\\\\s+\\\\d{1,2},?\\\\s+\\\\d{4})',           format: \"MMM d, yyyy\"],\r\n            [regex: '(\\\\d{1,2}\\\\s+[A-Za-z]{3}\\\\s+\\\\d{4})',             format: \"d MMM yyyy\"]\r\n        ]\r\n\r\n        events.each { ev ->\r\n            def msg = ev.fullFormattedMessage ?: \"\"\r\n            def lowerMsg = msg.toLowerCase()\r\n            if (!lowerMsg.contains(\"certificate\") || lowerMsg.contains(\"vsan\")) return\r\n\r\n            datePatterns.each { item ->\r\n                def matcher = (msg =~ item.regex)\r\n                if (matcher.find()) {\r\n                    try {\r\n                        def rawDate = matcher.group(1)\r\n                        if (item.format.contains(\"'T'\")) {\r\n                            rawDate = rawDate.replace(\" \", \"T\")\r\n                        }\r\n                        def sdf = new SimpleDateFormat(item.format, Locale.ENGLISH)\r\n                        sdf.setLenient(true)\r\n                        Date expDate = sdf.parse(rawDate)\r\n                        long days = TimeUnit.MILLISECONDS.toDays(expDate.getTime() - nowMillis)\r\n                        if (minDays == null || days < minDays) {\r\n                            minDays = days\r\n                        }\r\n                    } catch (Exception ignored) {}\r\n                }\r\n            }\r\n        }\r\n        return minDays\r\n    } catch (Exception ignored) {\r\n        return null\r\n    }\r\n}"
+  },
+  "type": 0,
+  "technicalNotes": "Based off of VMware_vCenter_Alerts 1.6.0 from LM Exchange",
+  "useWildValueAsUniqueIdentifier": false,
+  "version": 1795103940,
+  "registryMetadata": {
+    "currentUuid": "iee1QOqESsmcFxve8IVCnw",
+    "originalUuid": "iee1QOqESsmcFxve8IVCnw",
+    "locatorId": "",
+    "authorCompanyUuid": "f49c63c7-5a08-4a8a-9033-4152bc310592",
+    "registryVersion": "2.0.0",
+    "checksum": "ff88c9946863cc30352a8b8626c7cdb4",
+    "namespace": "",
+    "registryId": "",
+    "isChangedFromOrigin": true,
+    "status": ""
+  },
+  "multiInstance": true,
+  "graphs": [
+    {
+      "datapoints": [
+        {
+          "datapointName": "DaysRemaining",
+          "consolidationFn": "average",
+          "name": "DaysRemaining"
+        }
+      ],
+      "timeScale": "1day",
+      "name": "Certificate Days Remaining",
+      "verticalLabel": "Days",
+      "displayPriority": 1,
+      "scale1024": false,
+      "title": "Certificate Days Remaining - ##INSTANCE##",
+      "rigid": false,
+      "lines": [
+        {
+          "datapointName": "DaysRemaining",
+          "color": "blue",
+          "legend": "DaysRemaining",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ]
+    }
+  ],
+  "integrationMetadata": {
+    "publishedAtMS": 1795103969347,
+    "authorCompanyUuid": "f49c63c7-5a08-4a8a-9033-4152bc310592",
+    "namespace": "anmsandbox",
+    "registryVersion": "2.0.0",
+    "name": "",
+    "checksum": "ff88c9946863cc30352a8b8626c7cdb4",
+    "registryId": "21ad20b8-0a0c-43c5-8f6f-9128e8623da3",
+    "isPrivate": true,
+    "locator": "JALAGY",
+    "lineageId": "iee1QOqESsmcFxve8IVCnw",
+    "status": "SECURITY_REVIEW"
+  },
+  "name": "VMware_vCenter_RootAlarms",
+  "collectionInterval": "30m",
+  "dataSourceType": 1,
+  "group": ""
+}
