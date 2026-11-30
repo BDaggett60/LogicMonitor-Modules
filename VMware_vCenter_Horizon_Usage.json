@@ -1,0 +1,75 @@
+{
+  "collectionMethod": "script",
+  "datapoints": [
+    {
+      "max": "",
+      "triggerInterval": 0,
+      "dataType": 7,
+      "maxDigits": 4,
+      "description": "1 if vCenter hosts VMware Horizon infrastructure, 0 if not.",
+      "interpretMethod": "namevalue",
+      "interpretExpr": "horizon_in_use",
+      "type": "gauge",
+      "clearInterval": 0,
+      "originId": "1T7mKcSWRsKSmBetGRkwhw",
+      "useValue": "output",
+      "min": "",
+      "name": "HorizonInUse",
+      "noData": "Do not trigger an alert",
+      "statusDisplayNames": [
+        {
+          "statusDisplayName": "Not Used for Horizon",
+          "metricValue": "0",
+          "operator": "EQ"
+        },
+        {
+          "statusDisplayName": "Horizon Active",
+          "metricValue": "1",
+          "operator": "EQ"
+        }
+      ]
+    }
+  ],
+  "searchKeywords": "",
+  "displayedAs": "Horizon Integration Status",
+  "description": "",
+  "appliesTo": "",
+  "collectionAttrs": {
+    "type": "groovy",
+    "content": "import groovy.json.JsonSlurper\nimport javax.net.ssl.*\nimport java.security.cert.X509Certificate\n\n// Bypass SSL verification for self-signed vCenter certificates\ndef trustAllCerts = [\n    checkClientTrusted: { chain, authType -> },\n    checkServerTrusted: { chain, authType -> },\n    getAcceptedIssuers: { null }\n] as X509TrustManager\n\ndef sc = SSLContext.getInstance(\"SSL\")\nsc.init(null, [trustAllCerts] as TrustManager[], new java.security.SecureRandom())\nHttpsURLConnection.setDefaultSSLSocketFactory(sc.getSocketFactory())\nHttpsURLConnection.setDefaultHostnameVerifier({ hostname, session -> true } as HostnameVerifier)\n\ndef host = hostProps.get(\"system.hostname\")\n\n// Prioritize vcenter.user over esx.user\ndef user = hostProps.get(\"vcenter.user\") ?: hostProps.get(\"esx.user\") ?: hostProps.get(\"vmware.user\")\ndef pass = hostProps.get(\"vcenter.pass\") ?: hostProps.get(\"esx.pass\") ?: hostProps.get(\"vmware.pass\")\n\nif (!user || !pass) {\n    println \"DEBUG: Missing credentials on ${host}\"\n    return 1\n}\n\ntry {\n    // 1. Authenticate to vCenter REST API\n    def authUrl = new URL(\"https://${host}/api/session\")\n    def authConn = (HttpsURLConnection) authUrl.openConnection()\n    authConn.setRequestMethod(\"POST\")\n    \n    // Enforce UTF-8 encoding for passwords with special characters\n    def authString = \"${user}:${pass}\".getBytes(\"UTF-8\").encodeBase64().toString()\n    authConn.setRequestProperty(\"Authorization\", \"Basic ${authString}\")\n    authConn.setConnectTimeout(10000)\n    authConn.setReadTimeout(10000)\n\n    def code = authConn.responseCode\n    if (code != 201 && code != 200) {\n        def errText = authConn.errorStream ? authConn.errorStream.text : \"No error details\"\n        println \"DEBUG: Auth failed on ${host} using user '${user}' with HTTP ${code} - ${errText}\"\n        return 1\n    }\n\n    def sessionToken = new JsonSlurper().parseText(authConn.inputStream.text)\n\n    // 2. Query VM Folders for Horizon / Instant Clone / View signatures\n    def folderUrl = new URL(\"https://${host}/api/vcenter/folder?type=VIRTUAL_MACHINE\")\n    def folderConn = (HttpsURLConnection) folderUrl.openConnection()\n    folderConn.setRequestMethod(\"GET\")\n    folderConn.setRequestProperty(\"vmware-api-session-id\", sessionToken)\n\n    if (folderConn.responseCode != 200) {\n        println \"DEBUG: Folder query failed with HTTP ${folderConn.responseCode}\"\n        return 1\n    }\n\n    def folders = new JsonSlurper().parseText(folderConn.inputStream.text)\n    \n    // Check for standard Horizon VDI folder patterns\n    def horizonKeywords = [\"Horizon\", \"ClonePrep\", \"ViewComposer\", \"VDI\", \"InstantClone\"]\n    def isHorizon = folders.any { folder ->\n        horizonKeywords.any { kw -> folder.name?.toLowerCase()?.contains(kw.toLowerCase()) }\n    }\n\n    // 3. Clean up session\n    def logoutConn = (HttpsURLConnection) authUrl.openConnection()\n    logoutConn.setRequestMethod(\"DELETE\")\n    logoutConn.setRequestProperty(\"vmware-api-session-id\", sessionToken)\n    logoutConn.responseCode\n\n    println \"horizon_in_use=${isHorizon ? 1 : 0}\"\n    return 0\n\n} catch (Exception e) {\n    println \"DEBUG: Exception - ${e.class.name}: ${e.message}\"\n    return 1\n}"
+  },
+  "type": 0,
+  "technicalNotes": "",
+  "useWildValueAsUniqueIdentifier": false,
+  "version": 1795544540,
+  "registryMetadata": {
+    "currentUuid": "sCXrKLYfRsW4Dn2pjuZ_bg",
+    "originalUuid": "sCXrKLYfRsW4Dn2pjuZ_bg",
+    "locatorId": "",
+    "authorCompanyUuid": "f49c63c7-5a08-4a8a-9033-4152bc310592",
+    "registryVersion": "1.0.0",
+    "checksum": "aee306cde5e3c30bbdc894d549451d90",
+    "namespace": "",
+    "registryId": "",
+    "isChangedFromOrigin": false,
+    "status": ""
+  },
+  "multiInstance": false,
+  "integrationMetadata": {
+    "publishedAtMS": 1795544558975,
+    "authorCompanyUuid": "f49c63c7-5a08-4a8a-9033-4152bc310592",
+    "namespace": "anmsandbox",
+    "registryVersion": "1.0.0",
+    "name": "",
+    "checksum": "aee306cde5e3c30bbdc894d549451d90",
+    "registryId": "7b1909a3-7767-4a7b-b601-6c343773f3ce",
+    "isPrivate": true,
+    "locator": "PHFXRT",
+    "lineageId": "sCXrKLYfRsW4Dn2pjuZ_bg",
+    "status": "SECURITY_REVIEW"
+  },
+  "name": "VMware_vCenter_Horizon_Usage",
+  "collectionInterval": "1d",
+  "dataSourceType": 1,
+  "group": ""
+}
