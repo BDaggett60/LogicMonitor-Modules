@@ -1,0 +1,26 @@
+{
+  "searchKeywords": "",
+  "name": "VMware_vCenter_ESXi_Host",
+  "description": "Lets you see what host vCenter is running on",
+  "appliesTo": "hasCategory(\"VMware_vCenter\")",
+  "type": 5,
+  "technicalNotes": "",
+  "version": 1795633013,
+  "registryMetadata": {
+    "currentUuid": "hcqdQaEgSmeQrK2wUX0H0g",
+    "originalUuid": "hcqdQaEgSmeQrK2wUX0H0g",
+    "locatorId": "",
+    "authorCompanyUuid": "f49c63c7-5a08-4a8a-9033-4152bc310592",
+    "registryVersion": "1.0.0",
+    "checksum": "95c3b6d1fad1b05d7f90fcec8e1946a1",
+    "namespace": "",
+    "registryId": "",
+    "isChangedFromOrigin": false,
+    "status": ""
+  },
+  "script": {
+    "type": "groovy",
+    "content": "import com.santaba.agent.groovyapi.esx.ESX\nimport com.vmware.vim25.mo.*\n\ndef host = hostProps.get(\"system.hostname\")\ndef user = hostProps.get(\"esx.user\") ?: hostProps.get(\"vcenter.user\")\ndef pass = hostProps.get(\"esx.pass\") ?: hostProps.get(\"vcenter.pass\")\ndef url  = hostProps.get(\"esx.url\") ?: \"https://${host}/sdk\"\n\n// Optional override if the VM name in vSphere differs from displayname/hostname\ndef targetName = hostProps.get(\"vcenter.vm.name\") ?: hostProps.get(\"system.displayname\")\ndef shortName  = host?.tokenize('.')?.get(0)\n\ndef svc = new ESX()\nsvc.open(url, user, pass, 15 * 1000)\n\ntry {\n    def rootFolder = svc.getServiceInstance().getRootFolder()\n    def vms = new InventoryNavigator(rootFolder).searchManagedEntities(\"VirtualMachine\")\n\n    def vcVm = vms.find { vm ->\n        [targetName, host, shortName].any { candidate ->\n            candidate && (\n                vm.name?.equalsIgnoreCase(candidate) ||\n                vm.guest?.hostName?.equalsIgnoreCase(candidate)\n            )\n        }\n    }\n\n    if (vcVm && vcVm.runtime?.host) {\n        def esxiHost = new HostSystem(svc.getServiceInstance().getServerConnection(), vcVm.runtime.host)\n        println \"vcenter.esxi_host=${esxiHost.name}\"\n        println \"vcenter.vm_name=${vcVm.name}\"\n        return 0\n    }\n    return 1\n} finally {\n    svc.close()\n}"
+  },
+  "group": "VMware"
+}
